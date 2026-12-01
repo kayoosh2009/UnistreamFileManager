@@ -203,3 +203,304 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = ui.as_weak();
         ui.on_login(move |raw_url, team, password| {
             if team.trim().is_empty() {
+                set_status(&weak, "Select a team first", true);
+                return;
+            }
+            let base = normalize_url(&raw_url);
+            let team = team.to_string();
+            let password = password.to_string();
+            let state = state.clone();
+            let weak = weak.clone();
+            set_busy(&weak, true);
+            set_status(&weak, "Signing in...", false);
+
+            rt.spawn(async move {
+                let res = state
+                    .client
+                    .post(format!("{}/api/login", base))
+                    .json(&LoginRequest { team, password })
+                    .send()
+                    .await;
+
+                match res {
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<LoginResponse>().await {
+                            Ok(data) => {
+                                *state.base_url.lock().await = base.clone();
+                                *state.token.lock().await = data.token.clone();
+
+                                match load_files(&state.client, &base, &data.token).await {
+                                    Ok(files) => {
+                                        let count = files.len();
+                                        let w = weak.clone();
+                                        let _ = slint::invoke_from_event_loop(move || {
+                                            if let Some(ui) = w.upgrade() {
+                                                ui.set_password("".into());
+                                                ui.set_logged_in(true);
+                                            }
+                                        });
+                                        apply_files(&weak, files, format!("Files: {}", count));
+                                    }
+                                    Err(e) => {
+                                        set_status(&weak, e, true);
+                                        set_busy(&weak, false);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                set_status(&weak, format!("Auth parse error: {}", e), true);
+                                set_busy(&weak, false);
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        set_status(&weak, "Wrong team or password", true);
+                        set_busy(&weak, false);
+                    }
+                    Err(e) => {
+                        set_status(&weak, format!("Connection failed: {}", e), true);
+                        set_busy(&weak, false);
+                    }
+                }
+            });
+        });
+    }
+
+    // Выход
+    {
+        let rt = rt.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_logout(move || {
+            let state = state.clone();
+            rt.spawn(async move {
+                state.token.lock().await.clear();
+            });
+            if let Some(ui) = weak.upgrade() {
+                ui.set_files(ModelRc::new(VecModel::from(Vec::<FileItem>::new())));
+                ui.set_logged_in(false);
+                ui.set_status_text("Signed out".into());
+                ui.set_status_error(false);
+            }
+        });
+    }
+
+    // Обновить список
+    {
+        let rt = rt.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_refresh_files(move || {
+            let state = state.clone();
+            let weak = weak.clone();
+            set_busy(&weak, true);
+            set_status(&weak, "Syncing...", false);
+
+            rt.spawn(async move {
+                let base = state.base_url.lock().await.clone();
+                let token = state.token.lock().await.clone();
+                match load_files(&state.client, &base, &token).await {
+                    Ok(files) => {
+                        let count = files.len();
+                        apply_files(&weak, files, format!("Files: {}", count));
+                    }
+                    Err(e) => {
+                        set_status(&weak, e, true);
+                        set_busy(&weak, false);
+                    }
+                }
+            });
+        });
+    }
+
+    // Загрузка файла на сервер
+    {
+        let rt = rt.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_upload_file(move || {
+            let state = state.clone();
+            let weak = weak.clone();
+
+            rt.spawn(async move {
+                let Some(picked) = AsyncFileDialog::new().pick_file().await else {
+                    return;
+                };
+                let path = picked.path().to_path_buf();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()).map(String::from)
+                else {
+                    set_status(&weak, "Invalid file name", true);
+                    return;
+                };
+
+                set_busy(&weak, true);
+                set_status(&weak, format!("Uploading {}...", name), false);
+
+                let file = match File::open(&path).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        set_status(&weak, format!("Read error: {}", e), true);
+                        set_busy(&weak, false);
+                        return;
+                    }
+                };
+
+                let base = state.base_url.lock().await.clone();
+                let token = state.token.lock().await.clone();
+                let stream = ReaderStream::new(file);
+                let body = Body::wrap_stream(stream);
+
+                let resp = state
+                    .client
+                    .post(format!("{}/api/files/{}", base, encode_name(&name)))
+                    .header("X-Auth-Token", &token)
+                    .body(body)
+                    .send()
+                    .await;
+
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        match load_files(&state.client, &base, &token).await {
+                            Ok(files) => apply_files(&weak, files, format!("Uploaded {}", name)),
+                            Err(e) => {
+                                set_status(&weak, e, true);
+                                set_busy(&weak, false);
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        set_status(&weak, format!("Upload failed: {}", r.status()), true);
+                        set_busy(&weak, false);
+                    }
+                    Err(e) => {
+                        set_status(&weak, format!("Upload error: {}", e), true);
+                        set_busy(&weak, false);
+                    }
+                }
+            });
+        });
+    }
+
+    // Скачивание файла с сервера
+    {
+        let rt = rt.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_download_file(move |name| {
+            let name = name.to_string();
+            let state = state.clone();
+            let weak = weak.clone();
+
+            rt.spawn(async move {
+                let Some(dest) = AsyncFileDialog::new().set_file_name(&name).save_file().await
+                else {
+                    return;
+                };
+                let path = dest.path().to_path_buf();
+
+                set_busy(&weak, true);
+                set_status(&weak, format!("Downloading {}...", name), false);
+
+                let base = state.base_url.lock().await.clone();
+                let token = state.token.lock().await.clone();
+
+                let resp = state
+                    .client
+                    .get(format!("{}/api/files/{}", base, encode_name(&name)))
+                    .header("X-Auth-Token", &token)
+                    .send()
+                    .await;
+
+                match resp {
+                    Ok(mut r) if r.status().is_success() => {
+                        let mut file = match File::create(&path).await {
+                            Ok(f) => f,
+                            Err(e) => {
+                                set_status(&weak, format!("Save error: {}", e), true);
+                                set_busy(&weak, false);
+                                return;
+                            }
+                        };
+
+                        loop {
+                            match r.chunk().await {
+                                Ok(Some(chunk)) => {
+                                    if let Err(e) = file.write_all(&chunk).await {
+                                        set_status(&weak, format!("Write error: {}", e), true);
+                                        set_busy(&weak, false);
+                                        return;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(e) => {
+                                    set_status(&weak, format!("Stream error: {}", e), true);
+                                    set_busy(&weak, false);
+                                    return;
+                                }
+                            }
+                        }
+
+                        set_status(&weak, format!("Saved {}", name), false);
+                        set_busy(&weak, false);
+                    }
+                    Ok(r) => {
+                        set_status(&weak, format!("Download failed: {}", r.status()), true);
+                        set_busy(&weak, false);
+                    }
+                    Err(e) => {
+                        set_status(&weak, format!("Download error: {}", e), true);
+                        set_busy(&weak, false);
+                    }
+                }
+            });
+        });
+    }
+
+    // Удаление файла на сервере
+    {
+        let rt = rt.clone();
+        let state = state.clone();
+        let weak = ui.as_weak();
+        ui.on_delete_file(move |name| {
+            let name = name.to_string();
+            let state = state.clone();
+            let weak = weak.clone();
+            set_busy(&weak, true);
+            set_status(&weak, format!("Deleting {}...", name), false);
+
+            rt.spawn(async move {
+                let base = state.base_url.lock().await.clone();
+                let token = state.token.lock().await.clone();
+
+                let resp = state
+                    .client
+                    .delete(format!("{}/api/files/{}", base, encode_name(&name)))
+                    .header("X-Auth-Token", &token)
+                    .send()
+                    .await;
+
+                match resp {
+                    Ok(r) if r.status().is_success() => {
+                        match load_files(&state.client, &base, &token).await {
+                            Ok(files) => apply_files(&weak, files, format!("Deleted {}", name)),
+                            Err(e) => {
+                                set_status(&weak, e, true);
+                                set_busy(&weak, false);
+                            }
+                        }
+                    }
+                    Ok(r) => {
+                        set_status(&weak, format!("Delete failed: {}", r.status()), true);
+                        set_busy(&weak, false);
+                    }
+                    Err(e) => {
+                        set_status(&weak, format!("Delete error: {}", e), true);
+                        set_busy(&weak, false);
+                    }
+                }
+            });
+        });
+    }
+
+    ui.run()
+}
